@@ -130,7 +130,10 @@ class DriveTests(TestCase):
                 files.update.return_value.execute.return_value = item
                 with redirect_stdout(StringIO()):
                     g.cmd_push(args)
-                self.assertEqual(files.update.call_args.kwargs["fileId"], FID)
+                kwargs = files.update.call_args.kwargs
+                self.assertEqual(kwargs["fileId"], FID)
+                self.assertTrue(kwargs["media_body"].stream().closed)
+                path.unlink()
 
     def test_recursive_download_separates_names_that_sanitize_to_same_path(self):
         def downloader(fileobj, *_args, **_kw):

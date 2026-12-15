@@ -25,7 +25,7 @@ import os
 import re
 import sys
 import tempfile
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -582,11 +582,13 @@ def cmd_pull(a):
     out(r)
 
 
-def _media(path: Path, mime: str | None = None):
-    from googleapiclient.http import MediaFileUpload
+@contextmanager
+def _media(path: Path):
+    from googleapiclient.http import MediaIoBaseUpload
 
-    mime = mime or _upload_mime(path)
-    return MediaFileUpload(str(path), mimetype=mime, resumable=path.stat().st_size > 5 * 1024 * 1024)
+    with path.open("rb") as stream:
+        yield MediaIoBaseUpload(stream, mimetype=_upload_mime(path),
+                                resumable=path.stat().st_size > 5 * 1024 * 1024)
 
 
 def _upload_mime(path: Path) -> str:
@@ -619,12 +621,14 @@ def cmd_upload(a):
             raise Fail(f"--replace is ambiguous, {len(existing)} files match: "
                        f"{[short(e) for e in existing]}. Use 'push <path> <url>' on the right one.")
         if existing:
-            f = svc(acc).files().update(fileId=existing[0]["id"], media_body=_media(path),
-                                        fields=FIELDS, supportsAllDrives=True).execute()
+            with _media(path) as media:
+                f = svc(acc).files().update(fileId=existing[0]["id"], media_body=media,
+                                            fields=FIELDS, supportsAllDrives=True).execute()
             out({"action": "replaced", **short(f, acc)})
             return
-    f = svc(acc).files().create(body=body, media_body=_media(path), fields=FIELDS,
-                                supportsAllDrives=True).execute()
+    with _media(path) as media:
+        f = svc(acc).files().create(body=body, media_body=media, fields=FIELDS,
+                                    supportsAllDrives=True).execute()
     out({"action": "created", **short(f, acc)})
 
 
@@ -654,8 +658,9 @@ def cmd_push(a):
                    f"expected {a.expect_modified}). Re-pull and re-apply edits, or drop --expect-modified "
                    f"to overwrite.")
     body = {"name": a.name} if a.name else {}
-    f = svc(acc).files().update(fileId=m["id"], body=body, media_body=_media(path), fields=FIELDS,
-                                supportsAllDrives=True).execute()
+    with _media(path) as media:
+        f = svc(acc).files().update(fileId=m["id"], body=body, media_body=media, fields=FIELDS,
+                                    supportsAllDrives=True).execute()
     out({"action": "updated", "native": m["mimeType"] in EXPORT, **short(f, acc)})
 
 
@@ -784,8 +789,9 @@ def cmd_transfer(a):
         if m["mimeType"] in ("application/vnd.google-apps.document", "application/vnd.google-apps.spreadsheet",
                              "application/vnd.google-apps.presentation"):
             body["mimeType"] = m["mimeType"]  # re-convert to native on the other side
-        f = svc(dst_acc).files().create(body=body, media_body=_media(p), fields=FIELDS,
-                                        supportsAllDrives=True).execute()
+        with _media(p) as media:
+            f = svc(dst_acc).files().create(body=body, media_body=media, fields=FIELDS,
+                                            supportsAllDrives=True).execute()
     out({"action": "transferred", "from": {"account": src_acc, "id": m["id"]}, **short(f, dst_acc)})
 
 
