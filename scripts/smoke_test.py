@@ -13,9 +13,15 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def run(command, *, env=None, expected=0):
-    result = subprocess.run(command, env=env, text=True, capture_output=True, timeout=120)
+    # A cold uv run may download Python or build dependencies before the CLI starts.
+    try:
+        result = subprocess.run(command, env=env, encoding="utf-8", capture_output=True, timeout=300)
+    except subprocess.TimeoutExpired as exc:
+        stdout = (exc.stdout or b"").decode("utf-8", errors="replace")
+        stderr = (exc.stderr or b"").decode("utf-8", errors="replace")
+        raise RuntimeError(f"{command} timed out after {exc.timeout}s\n{stdout}\n{stderr}") from exc
     if result.returncode != expected:
-        raise RuntimeError(f"{command} returned {result.returncode}: {result.stderr}")
+        raise RuntimeError(f"{command} returned {result.returncode}:\n{result.stdout}\n{result.stderr}")
     return result.stdout
 
 
