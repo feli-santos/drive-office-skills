@@ -85,7 +85,8 @@ class Fail(Exception):
 
 
 def out(obj):
-    print(json.dumps(obj, indent=2, ensure_ascii=False))
+    # ASCII escapes keep JSON writable on legacy console/pipe encodings.
+    print(json.dumps(obj, indent=2))
 
 
 # ---------------------------------------------------------------- accounts / auth
@@ -167,9 +168,14 @@ def cmd_auth(a):
         raise Fail(f"missing OAuth client file: {CLIENT}. See SKILL.md 'One-time setup'.")
     HOME.mkdir(parents=True, exist_ok=True, mode=0o700)
     TOKENS.mkdir(exist_ok=True, mode=0o700)
+    cfg = load_config()
+    bound_email = cfg.get("emails", {}).get(a.alias)
+    if a.email and bound_email and a.email.strip().casefold() != bound_email.casefold():
+        raise Fail("this alias is bound to another account; use a new alias")
+    expected = bound_email or a.email
     kw = {"prompt": "consent select_account", "access_type": "offline"}
-    if a.email:
-        kw["login_hint"] = a.email
+    if expected:
+        kw["login_hint"] = expected.strip()
     try:
         flow = InstalledAppFlow.from_client_secrets_file(str(client), SCOPES)
         with redirect_stdout(sys.stderr):
@@ -185,10 +191,9 @@ def cmd_auth(a):
     except Exception as e:
         raise Fail(f"OAuth did not complete ({type(e).__name__}). Check the desktop client, "
                    "browser consent, and administrator policy; then retry.") from None
-    if a.email and email.casefold() != a.email.strip().casefold():
-        raise Fail("the signed-in account does not match --email; saved credentials were not changed")
+    if expected and email.casefold() != expected.strip().casefold():
+        raise Fail("the signed-in account does not match the expected account; saved credentials were not changed")
     write_secret(TOKENS / f"{a.alias}.json", creds.to_json())
-    cfg = load_config()
     if not cfg.get("default"):
         cfg["default"] = a.alias
     cfg.setdefault("emails", {})[a.alias] = email
@@ -411,7 +416,11 @@ def cmd_ls(a):
 
 
 def cmd_search(a):
-    accs = ordered_accounts(a.account) if a.account not in (None, "auto") else accounts()
+    parent = parse_id(a.parent) if a.parent else None
+    if parent == "root":
+        accs = [default_account(a.account)]
+    else:
+        accs = ordered_accounts(a.account) if a.account not in (None, "auto") else accounts()
     if not accs:
         raise Fail("no accounts authorized")
     q = []
@@ -426,8 +435,8 @@ def cmd_search(a):
              "slides": "application/vnd.google-apps.presentation",
              "folder": FOLDER, "pdf": "application/pdf"}.get(a.type, a.type)
         q.append(f"mimeType = '{q_escape(t)}'")
-    if a.parent:
-        q.append(f"'{parse_id(a.parent)}' in parents")
+    if parent:
+        q.append(f"'{parent}' in parents")
     if not a.trashed:
         q.append("trashed = false")
     from googleapiclient.errors import HttpError

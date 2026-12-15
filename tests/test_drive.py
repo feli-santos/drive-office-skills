@@ -1,6 +1,6 @@
 """Offline regression checks; no real credentials or Drive traffic."""
 from contextlib import redirect_stdout
-from io import StringIO
+from io import BytesIO, StringIO, TextIOWrapper
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import TestCase, main
@@ -44,6 +44,23 @@ class DriveTests(TestCase):
             service.assert_called_once_with("team")
             ordered.assert_not_called()
 
+    def test_search_home_does_not_include_other_accounts(self):
+        args = SimpleNamespace(parent="https://drive.google.com/drive/u/4/home", account="auto", raw=False,
+                               query="plan", fulltext=False, type=None, trashed=False, limit=10)
+        with (patch.object(g, "default_account", return_value="team"),
+              patch.object(g, "accounts", return_value=["team", "personal"]),
+              patch.object(g, "paged", return_value=[]) as paged, redirect_stdout(StringIO())):
+            g.cmd_search(args)
+        paged.assert_called_once_with("team", "(name contains 'plan') and 'root' in parents and trashed = false",
+                                      10, order="modifiedTime desc")
+
+    def test_json_output_survives_legacy_pipe_encoding(self):
+        with TextIOWrapper(BytesIO(), encoding="cp1252") as legacy:
+            with redirect_stdout(legacy):
+                g.out({"name": "資料"})
+            legacy.flush()
+            self.assertEqual(json.loads(legacy.buffer.getvalue()), {"name": "資料"})
+
     def test_valid_alias(self):
         self.assertTrue(g.valid_alias("team-2"))
         for value in ("auto", "../escape", "x/y", "x\\y", "", "name;other"):
@@ -58,9 +75,11 @@ class DriveTests(TestCase):
             token.write_text("synthetic sentinel")
             client = home / "client_secret.json"
             client.touch()
-            args = SimpleNamespace(alias="team", email="expected@example.com", no_browser=False)
+            cfg = home / "config.json"
+            cfg.write_text(json.dumps({"emails": {"team": "expected@example.com"}}))
+            args = SimpleNamespace(alias="team", email=None, no_browser=False)
             with (patch.object(g, "HOME", home), patch.object(g, "TOKENS", tokens),
-                  patch.object(g, "CLIENT", client),
+                  patch.object(g, "CLIENT", client), patch.object(g, "CONFIG", cfg),
                   patch("google_auth_oauthlib.flow.InstalledAppFlow.from_client_secrets_file"),
                   patch("googleapiclient.discovery.build") as build):
                 build.return_value.about.return_value.get.return_value.execute.return_value = {

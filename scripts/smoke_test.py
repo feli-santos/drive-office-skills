@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -28,12 +29,19 @@ def main():
         work = Path(tmp)
         skills = work / "skills"
         env = {**os.environ, "GDRIVE_HOME": str(work / "empty-drive-config"), "UV_PYTHON": sys.executable}
-        install = [sys.executable, str(ROOT / "scripts/install.py"), "--target", str(skills)]
+        bundle = work / "checkout"
+        shutil.copytree(ROOT / "skills", bundle / "skills")
+        (bundle / "scripts").mkdir()
+        installer = bundle / "scripts/install.py"
+        shutil.copyfile(ROOT / "scripts/install.py", installer)
+        (bundle / "skills/gdrive/client_secret.json").write_text("synthetic local file")
+        install = [sys.executable, str(installer), "--target", str(skills)]
         run([*install, "--dry-run"])
         require(not skills.exists(), "dry run wrote to the target")
         run(install)
         run(install)
         require(len(list(skills.glob("*/SKILL.md"))) == 5, "expected five installed skills")
+        require(not (skills / "gdrive/client_secret.json").exists(), "installer copied a non-bundle file")
         manifest = skills / "gdrive/SKILL.md"
         manifest.write_text("existing skill\n")
         run(install, expected=1)

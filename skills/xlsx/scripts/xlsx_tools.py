@@ -146,10 +146,12 @@ def set_cell(input_path: Path, output: Path, sheet_name: str, address: str, raw_
         if address in sheet.merged_cells:
             raise ValueError("refusing to edit a merged range")
         cell = sheet[address]
+        # Like Worksheet.array_formulae, scan instantiated cells rather than a potentially huge rectangular grid.
+        data_tables = (c.value.ref for c in sheet._cells.values() if isinstance(c.value, DataTableFormula))
         if cell.data_type == "f" or any(
-            address in CellRange(ref) for ref in sheet.array_formulae.values()
+            address in CellRange(ref) for ref in (*sheet.array_formulae.values(), *data_tables)
         ):
-            raise ValueError("refusing to replace a formula or edit an array-formula range")
+            raise ValueError("refusing to replace a formula or edit an array-formula or data-table range")
         try:
             cell.value = value
         except IllegalCharacterError:
