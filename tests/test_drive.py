@@ -61,6 +61,54 @@ class DriveTests(TestCase):
             legacy.flush()
             self.assertEqual(json.loads(legacy.buffer.getvalue()), {"name": "資料"})
 
+    def test_missing_default_does_not_redirect_a_write(self):
+        args = SimpleNamespace(parent=None, account="auto", exist_ok=False, name="Plan")
+        with (patch.object(g, "accounts", return_value=["personal"]),
+              patch.object(g, "load_config", return_value={"default": "team"}),
+              patch.object(g, "svc") as service):
+            with self.assertRaisesRegex(g.Fail, "no usable default"):
+                g.cmd_mkdir(args)
+            service.assert_not_called()
+            self.assertEqual(g.default_account("personal"), "personal")
+
+    def test_logout_leaves_default_unset(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            tokens = home / "tokens"
+            tokens.mkdir()
+            for name in ("team", "personal"):
+                (tokens / f"{name}.json").touch()
+            cfg = home / "config.json"
+            cfg.write_text(json.dumps({"default": "team"}))
+            with (patch.object(g, "HOME", home), patch.object(g, "TOKENS", tokens),
+                  patch.object(g, "CONFIG", cfg), redirect_stdout(StringIO())):
+                g.cmd_logout(SimpleNamespace(alias="team"))
+                self.assertIsNone(g.load_config()["default"])
+                with self.assertRaisesRegex(g.Fail, "no usable default"):
+                    g.default_account("auto")
+                g.cmd_accounts(SimpleNamespace(set_default="personal", show_emails=False))
+                self.assertEqual(g.default_account("auto"), "personal")
+
+    def test_corrupt_token_does_not_block_other_accounts(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            (home / "broken.json").write_text("corrupt synthetic token")
+            service = MagicMock()
+            service.files.return_value.get.return_value.execute.return_value = {"id": FID}
+
+            def get_service(alias):
+                if alias == "broken":
+                    g.creds_for(alias)
+                return service
+
+            with (patch.object(g, "TOKENS", home),
+                  patch.object(g, "ordered_accounts", return_value=["broken", "team"]),
+                  patch.object(g, "svc", side_effect=get_service) as mocked):
+                self.assertEqual(g.resolve(FID, "auto"), ("team", {"id": FID}))
+                self.assertEqual([c.args[0] for c in mocked.call_args_list], ["broken", "team"])
+                with self.assertRaisesRegex(g.Fail, "saved credentials.*unreadable"):
+                    g.creds_for("broken")
+
     def test_valid_alias(self):
         self.assertTrue(g.valid_alias("team-2"))
         for value in ("auto", "../escape", "x/y", "x\\y", "", "name;other"):
@@ -88,6 +136,65 @@ class DriveTests(TestCase):
                 with self.assertRaisesRegex(g.Fail, "does not match"):
                     g.cmd_auth(args)
             self.assertEqual(token.read_text(), "synthetic sentinel")
+
+    def test_oauth_reloads_bindings_written_during_consent(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            tokens = home / "tokens"
+            client = home / "client_secret.json"
+            client.touch()
+            cfg = home / "config.json"
+            args = SimpleNamespace(alias="team", email=None, no_browser=False)
+            got = MagicMock()
+            got.to_json.return_value = "synthetic team token"
+
+            def sign_in(*_args, **_kwargs):
+                # Simulate a separate auth completing while the browser is open.
+                with g.account_lock():
+                    g.save_config({"default": "personal", "emails": {"personal": "personal@example.com"}})
+                    g.write_secret(tokens / "personal.json", "synthetic personal token")
+                return got
+
+            with (patch.object(g, "HOME", home), patch.object(g, "TOKENS", tokens),
+                  patch.object(g, "CLIENT", client), patch.object(g, "CONFIG", cfg),
+                  patch("google_auth_oauthlib.flow.InstalledAppFlow.from_client_secrets_file") as flow,
+                  patch("googleapiclient.discovery.build") as build, redirect_stdout(StringIO())):
+                flow.return_value.run_local_server.side_effect = sign_in
+                build.return_value.about.return_value.get.return_value.execute.return_value = {
+                    "user": {"emailAddress": "team@example.com"}
+                }
+                g.cmd_auth(args)
+                self.assertEqual(g.load_config(), {"default": "personal", "emails": {
+                    "personal": "personal@example.com", "team": "team@example.com"
+                }})
+                self.assertEqual(g.accounts(), ["personal", "team"])
+
+    def test_oauth_refuses_a_conflicting_binding_written_during_consent(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            tokens = home / "tokens"
+            client = home / "client_secret.json"
+            client.touch()
+            cfg = home / "config.json"
+            args = SimpleNamespace(alias="team", email=None, no_browser=False)
+
+            def sign_in(*_args, **_kwargs):
+                with g.account_lock():
+                    g.save_config({"default": "team", "emails": {"team": "first@example.com"}})
+                    g.write_secret(tokens / "team.json", "synthetic first token")
+                return MagicMock()
+
+            with (patch.object(g, "HOME", home), patch.object(g, "TOKENS", tokens),
+                  patch.object(g, "CLIENT", client), patch.object(g, "CONFIG", cfg),
+                  patch("google_auth_oauthlib.flow.InstalledAppFlow.from_client_secrets_file") as flow,
+                  patch("googleapiclient.discovery.build") as build):
+                flow.return_value.run_local_server.side_effect = sign_in
+                build.return_value.about.return_value.get.return_value.execute.return_value = {
+                    "user": {"emailAddress": "second@example.com"}
+                }
+                with self.assertRaisesRegex(g.Fail, "does not match"):
+                    g.cmd_auth(args)
+                self.assertEqual((tokens / "team.json").read_text(), "synthetic first token")
 
     def test_pull_collision_does_not_overwrite(self):
         with tempfile.TemporaryDirectory() as td:

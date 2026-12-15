@@ -5,6 +5,7 @@
 #   "google-api-python-client>=2.100",
 #   "google-auth-oauthlib>=1.2",
 #   "google-auth-httplib2>=0.2",
+#   "filelock>=3.32.7,<4",
 # ]
 # ///
 """Google Drive CLI. Multi-account, URL-aware.
@@ -95,8 +96,19 @@ def load_config() -> dict:
 
 
 def save_config(cfg: dict):
-    HOME.mkdir(parents=True, exist_ok=True, mode=0o700)
     write_secret(CONFIG, json.dumps(cfg, indent=2))
+
+
+@contextmanager
+def account_lock():
+    from filelock import FileLock, Timeout
+
+    HOME.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        with FileLock(str(HOME / ".accounts.lock"), timeout=10, mode=0o600):
+            yield
+    except Timeout:
+        raise Fail("account settings are busy; retry in a moment") from None
 
 
 def write_secret(path: Path, data: str):
@@ -129,10 +141,14 @@ def creds_for(alias: str):
     from google.oauth2.credentials import Credentials
 
     tok = TOKENS / f"{alias}.json"
-    if not tok.exists():
-        raise Fail(f"account '{alias}' not authorized. Run: gdrive.py auth {alias}")
-    # token json embeds client_id/secret, so refresh works with per-account clients too
-    creds = Credentials.from_authorized_user_file(str(tok), SCOPES)
+    try:
+        snapshot = tok.read_bytes()
+        # Token JSON embeds client info, so refresh works with per-account clients too.
+        creds = Credentials.from_authorized_user_info(json.loads(snapshot), SCOPES)
+    except FileNotFoundError:
+        raise Fail(f"account '{alias}' not authorized. Run: gdrive.py auth {alias}") from None
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
+        raise Fail(f"saved credentials for '{alias}' are unreadable. Re-run: gdrive.py auth {alias}") from None
     if not creds.valid:
         if creds.expired and creds.refresh_token:
             try:
@@ -140,7 +156,14 @@ def creds_for(alias: str):
             except Exception:  # revoked / expired refresh token
                 raise Fail(f"token for '{alias}' could not be refreshed. "
                            f"Re-run: gdrive.py auth {alias}") from None
-            write_secret(tok, creds.to_json())
+            with account_lock():
+                try:
+                    unchanged = tok.read_bytes() == snapshot
+                except FileNotFoundError:
+                    unchanged = False
+                if not unchanged:
+                    raise Fail(f"credentials for '{alias}' changed during refresh; retry")
+                write_secret(tok, creds.to_json())
         else:
             raise Fail(f"token for '{alias}' invalid. Re-run: gdrive.py auth {alias}")
     return creds
@@ -191,23 +214,30 @@ def cmd_auth(a):
     except Exception as e:
         raise Fail(f"OAuth did not complete ({type(e).__name__}). Check the desktop client, "
                    "browser consent, and administrator policy; then retry.") from None
-    if expected and email.casefold() != expected.strip().casefold():
-        raise Fail("the signed-in account does not match the expected account; saved credentials were not changed")
-    write_secret(TOKENS / f"{a.alias}.json", creds.to_json())
-    if not cfg.get("default"):
-        cfg["default"] = a.alias
-    cfg.setdefault("emails", {})[a.alias] = email
-    save_config(cfg)
+    with account_lock():
+        cfg = load_config()
+        current = cfg.get("emails", {}).get(a.alias)
+        if any(e and email.casefold() != e.strip().casefold() for e in (expected, current)):
+            raise Fail("the signed-in account does not match the expected account; saved credentials were not changed")
+        if not cfg.get("default") and not accounts():
+            cfg["default"] = a.alias
+        cfg.setdefault("emails", {})[a.alias] = email
+        # Persist the binding before installing the token; an interrupted attempt must not leave an unbound token.
+        save_config(cfg)
+        write_secret(TOKENS / f"{a.alias}.json", creds.to_json())
     out({"authorized": a.alias, "default": cfg["default"]})
 
 
 def cmd_accounts(a):
-    cfg = load_config()
     if a.set_default:
-        if a.set_default not in accounts():
-            raise Fail(f"unknown account '{a.set_default}'")
-        cfg["default"] = a.set_default
-        save_config(cfg)
+        with account_lock():
+            cfg = load_config()
+            if a.set_default not in accounts():
+                raise Fail(f"unknown account '{a.set_default}'")
+            cfg["default"] = a.set_default
+            save_config(cfg)
+    else:
+        cfg = load_config()
     rows = [{"alias": x} for x in accounts()]
     if a.show_emails:
         for row in rows:
@@ -217,15 +247,15 @@ def cmd_accounts(a):
 
 def cmd_logout(a):
     tok = TOKENS / f"{a.alias}.json"
-    if not tok.exists():
-        raise Fail(f"unknown account '{a.alias}'")
-    tok.unlink()
-    cfg = load_config()
-    cfg.get("emails", {}).pop(a.alias, None)
-    if cfg.get("default") == a.alias:
-        rest = accounts()
-        cfg["default"] = rest[0] if rest else None
-    save_config(cfg)
+    with account_lock():
+        if not tok.exists():
+            raise Fail(f"unknown account '{a.alias}'")
+        cfg = load_config()
+        tok.unlink()
+        cfg.get("emails", {}).pop(a.alias, None)
+        if cfg.get("default") == a.alias:
+            cfg["default"] = None
+        save_config(cfg)
     out({"removed": a.alias})
 
 
@@ -327,7 +357,15 @@ def resolve(ref: str, pref: str | None, fields: str = FIELDS, follow: bool = Tru
 
 
 def default_account(pref: str | None) -> str:
-    return ordered_accounts(pref)[0]
+    if pref and pref != "auto":
+        return ordered_accounts(pref)[0]
+    aliases = accounts()
+    if not aliases:
+        raise Fail("no accounts authorized. Run: gdrive.py auth <alias> (see SKILL.md)")
+    default = load_config().get("default")
+    if default not in aliases:
+        raise Fail("no usable default account; pass -a <alias> or run accounts --set-default <alias>")
+    return default
 
 
 def short(m: dict, acc: str | None = None) -> dict:

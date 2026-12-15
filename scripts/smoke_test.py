@@ -54,7 +54,7 @@ def main():
         require(json.loads(accounts) == {"accounts": [], "default": None}, "non-empty account inventory")
         run(["uv", "run", "--script", str(drive), "auth", "../escape"], env=env, expected=2)
         run(["uv", "run", "--with", "google-api-python-client>=2.100", "--with", "google-auth-oauthlib>=1.2",
-             "python", "-m", "unittest", "discover", "-s", str(ROOT / "tests")], env=env)
+             "--with", "filelock>=3.32.7,<4", "python", "-m", "unittest", "discover", "-s", str(ROOT / "tests")], env=env)
         print("Drive: clean account inventory and offline OAuth, URL, download, edit and mutation tests")
 
         for kind in ("docx", "xlsx", "pptx", "pdf"):
