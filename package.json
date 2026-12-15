@@ -1,0 +1,9 @@
+{
+  "name": "drive-office-skills",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Google Drive and document workflows for shell-enabled Agent Skills clients",
+  "license": "MIT",
+  "keywords": ["pi-package", "agent-skills", "google-drive"],
+  "pi": { "skills": ["./skills"] }
+}

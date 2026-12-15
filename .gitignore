@@ -1,0 +1,14 @@
+# Never commit local credentials, generated documents, or build state.
+**/client_secret*.json
+**/tokens/
+**/pi-gdrive/
+.env
+.env.*
+*.docx
+*.xlsx
+*.pptx
+*.pdf
+__pycache__/
+.venv/
+.ruff_cache/
+.DS_Store
